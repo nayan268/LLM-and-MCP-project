@@ -1,6 +1,13 @@
 import sqlite3
 import pandas as pd
-from mcp.server.fastmcp import FastMCP
+import io
+import matplotlib
+import matplotlib.pyplot as plt
+from mcp.server.fastmcp import FastMCP, Image
+
+# Use the Agg backend for matplotlib so it doesn't try to open a GUI window
+# which causes issues in server environments without a display.
+matplotlib.use('Agg')
 
 # Initialize the server
 mcp = FastMCP("Pipeline Interrogator")
@@ -24,6 +31,7 @@ db_conn = setup_mock_data_warehouse()
 
 # --- 1. Resources: Exposing Cloud Logs ---
 # Resources are data the LLM can pull into its context window.
+
 @mcp.resource("s3://cloudflow-logs/recent-errors.log", description="Recent S3 pipeline error logs")
 def read_s3_error_logs() -> str:
     """Read the most recent pipeline error logs from the S3 bucket."""
@@ -33,8 +41,20 @@ def read_s3_error_logs() -> str:
     [2026-07-03 10:15:01] INFO: Pipeline job_102 terminated with status FAILED.
     """
 
+# ADVANCED FEATURE: Resource Templates
+# This allows the LLM to dynamically construct URIs based on parameters.
+@mcp.resource("s3://cloudflow-logs/{year}/{month}/{day}.log")
+def read_historical_logs(year: str, month: str, day: str) -> str:
+    """Read historical logs for a specific date using a resource template."""
+    # In a real app, this would use boto3 to fetch the specific S3 object
+    if year == "2026" and month == "07" and day == "03":
+        return f"[{year}-{month}-{day} 10:15:00] FATAL: Timeout writing to target table\n[{year}-{month}-{day} 10:14:55] ERROR: Connection timeout on node worker-3"
+    return f"No errors recorded for {year}-{month}-{day}."
+
+
 # --- 2. Tools: Taking Action ---
 # Tools are functions the LLM can call to execute logic.
+
 @mcp.tool()
 def query_bigquery(sql_query: str) -> str:
     """
@@ -46,6 +66,55 @@ def query_bigquery(sql_query: str) -> str:
         return df.to_json(orient="records")
     except Exception as e:
         return f"Error executing query: {str(e)}"
+
+# ADVANCED FEATURE: Rich Media Tools
+# This returns an image to the client, demonstrating multimodal capabilities.
+@mcp.tool()
+def generate_pipeline_chart() -> Image:
+    """Generates a bar chart showing the number of rows processed per job. Returns an Image object."""
+    df = pd.read_sql_query("SELECT job_id, rows_processed, status FROM pipeline_runs", db_conn)
+    
+    # Create plot
+    plt.figure(figsize=(8, 4))
+    
+    # Color successful jobs blue, failed jobs red
+    colors = ['red' if status == 'FAILED' else 'blue' for status in df['status']]
+    
+    plt.bar(df['job_id'], df['rows_processed'], color=colors)
+    plt.title('Rows Processed by Pipeline Job')
+    plt.xlabel('Job ID')
+    plt.ylabel('Rows Processed')
+    
+    # Save to bytes
+    buf = io.BytesIO()
+    plt.savefig(buf, format='png')
+    plt.close()
+    
+    # FastMCP Image object handles the base64 encoding automatically for the MCP response
+    image_data = buf.getvalue()
+    return Image(data=image_data, format="png")
+
+
+# --- 3. Prompts: Standardized Workflows ---
+# Prompts are predefined templates the client can request to initiate a complex workflow.
+
+@mcp.prompt()
+def generate_incident_report(job_id: str) -> str:
+    """Creates a standardized prompt for the LLM to investigate a specific failed job."""
+    return f"""
+    Please generate an official Incident Report for pipeline failure: {job_id}.
+    
+    To do this, you must:
+    1. Query the database using the `query_bigquery` tool to get the exact failure timestamp and error message for {job_id}.
+    2. Read the S3 error logs (either using the recent logs resource or the historical logs resource based on the date) to find the root cause.
+    3. Generate a chart of recent job performance using `generate_pipeline_chart` to include in your report.
+    4. Format your response using the standard company template:
+       - Incident ID
+       - Time of Failure
+       
+       - Root Cause Analysis
+       - Recommended Fix
+    """
 
 if __name__ == "__main__":
     # Run the server using stdio transport (required for local clients)
