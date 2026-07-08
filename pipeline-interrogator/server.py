@@ -32,6 +32,17 @@ db_conn = setup_mock_data_warehouse()
 # --- 1. Resources: Exposing Cloud Logs ---
 # Resources are data the LLM can pull into its context window.
 
+@mcp.resource("config://pipeline-env.json", description="Pipeline environment configuration")
+def read_system_config() -> str:
+    """Returns the current environment configuration as a JSON string."""
+    import json
+    return json.dumps({
+        "environment": "production",
+        "region": "us-east-1",
+        "auto_retry_enabled": False,
+        "max_memory_gb": 16
+    }, indent=2)
+
 @mcp.resource("s3://cloudflow-logs/recent-errors.log", description="Recent S3 pipeline error logs")
 def read_s3_error_logs() -> str:
     """Read the most recent pipeline error logs from the S3 bucket."""
@@ -95,6 +106,57 @@ def generate_pipeline_chart() -> Image:
     return Image(data=image_data, format="png")
 
 
+@mcp.tool()
+def restart_pipeline_job(job_id: str) -> str:
+    """
+    Restarts a failed pipeline job by resetting its status to PENDING in the database.
+    Use this ONLY after diagnosing the root cause.
+    """
+    try:
+        cursor = db_conn.cursor()
+        # Check if job exists and its current status
+        cursor.execute("SELECT status FROM pipeline_runs WHERE job_id = ?", (job_id,))
+        result = cursor.fetchone()
+        
+        if not result:
+            return f"Error: Job {job_id} not found."
+        if result[0] != "FAILED":
+            return f"Error: Job {job_id} is currently {result[0]}. Only FAILED jobs can be restarted."
+        
+        # Update the job safely
+        cursor.execute(
+            "UPDATE pipeline_runs SET status = 'PENDING', error_message = NULL, rows_processed = 0 WHERE job_id = ?", 
+            (job_id,)
+        )
+        db_conn.commit()
+        return f"Successfully queued job {job_id} for restart. Status set to PENDING."
+    except Exception as e:
+        return f"Database error during restart: {str(e)}"
+
+@mcp.tool()
+def search_cloud_logs(keyword: str, max_results: int = 5) -> str:
+    """
+    Searches all available cloud logs for a specific keyword. 
+    Useful for tracking down specific error codes or worker nodes efficiently.
+    """
+    # Simulated massive log corpus
+    logs = [
+        "[2026-07-03 10:14:55] ERROR: Connection timeout on node worker-3",
+        "[2026-07-03 10:14:58] WARN: Memory usage exceeding 85% on node worker-3",
+        "[2026-07-03 10:15:00] FATAL: Timeout writing to target table 'prod_dataset.daily_metrics'",
+        "[2026-07-04 09:12:00] INFO: Node worker-3 recovered.",
+        "[2026-07-04 09:25:00] WARN: API rate limit approaching for destination warehouse."
+    ]
+    
+    # Filter logs based on keyword
+    results = [line for line in logs if keyword.lower() in line.lower()]
+    
+    if not results:
+        return f"No logs found containing the keyword: '{keyword}'"
+    
+    return "\n".join(results[:max_results])
+
+
 # --- 3. Prompts: Standardized Workflows ---
 # Prompts are predefined templates the client can request to initiate a complex workflow.
 
@@ -105,15 +167,16 @@ def generate_incident_report(job_id: str) -> str:
     Please generate an official Incident Report for pipeline failure: {job_id}.
     
     To do this, you must:
-    1. Query the database using the `query_bigquery` tool to get the exact failure timestamp and error message for {job_id}.
-    2. Read the S3 error logs (either using the recent logs resource or the historical logs resource based on the date) to find the root cause.
-    3. Generate a chart of recent job performance using `generate_pipeline_chart` to include in your report.
-    4. Format your response using the standard company template:
-       - Incident ID
-       - Time of Failure
-       
+    1. Read the `config://pipeline-env.json` resource to check the environment configuration.
+    2. Query the database using the `query_bigquery` tool to get the exact failure timestamp and error message for {job_id}.
+    3. Use the `search_cloud_logs` tool to look for specific keywords related to the error message (e.g., node names or table names).
+    4. Generate a chart of recent job performance using `generate_pipeline_chart` to include in your report.
+    5. If the error appears to be a transient issue (like a timeout) and `auto_retry_enabled` is False, use the `restart_pipeline_job` tool to restart it!
+    6. Format your response using the standard company template:
+       - Incident ID & Environment
        - Root Cause Analysis
-       - Recommended Fix
+       - Corrective Action Taken (Did you restart it?)
+       - Recommended Long-term Fix
     """
 
 if __name__ == "__main__":
