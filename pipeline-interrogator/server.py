@@ -171,14 +171,4 @@ def generate_incident_report(job_id: str) -> str:
     2. Query the database using the `query_bigquery` tool to get the exact failure timestamp and error message for {job_id}.
     3. Use the `search_cloud_logs` tool to look for specific keywords related to the error message (e.g., node names or table names).
     4. Generate a chart of recent job performance using `generate_pipeline_chart` to include in your report.
-    5. If the error appears to be a transient issue (like a timeout) and `auto_retry_enabled` is False, use the `restart_pipeline_job` tool to restart it!
-    6. Format your response using the standard company template:
-       - Incident ID & Environment
-       - Root Cause Analysis
-       - Corrective Action Taken (Did you restart it?)
-       - Recommended Long-term Fix
-    """
-
-if __name__ == "__main__":
-    # Run the server using stdio transport (required for local clients)
-    mcp.run(transport='stdio')
+    5. If the error appears to be a transient issue (like a timeout) and `auto_retry_enabled` is False, use the `restart_pipeline_job` tool to restart it"""
